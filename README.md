@@ -1,125 +1,91 @@
 # JESTER
 
-Dual Dobot Magician teleoperation system.
+Dual Dobot Magician teleoperation. The leader supplies four measured joint
+angles and the follower mirrors them within JESTER’s operating envelope.
+Both interfaces show the physical port assigned to each role.
 
-JESTER establishes a real-time master-slave relationship between two Dobot Magician robotic arms. By capturing the end-effector position vector from the leader arm ("Monkey Do"), JESTER replicates every movement onto the follower arm ("Monkey Follow") with minimal latency and high positional fidelity.
+## Connect and operate
 
-![Teleop Workflow](git_assets/overview_1.png)
+Install with Python 3.12 or later and `uv`.
 
----
-
-## Architecture
-
-The system operates through an integrated four-stage pipeline designed for low latency and smooth trajectory execution.
-
-1. **Leader Arm (Master / "Monkey Do")**  
-   Physical motion applied to the master arm serves as the spatial input for the teleoperation system.
-
-2. **Position Vector Extraction (Read XYZ)**  
-   Cartesian position vectors $(X, Y, Z, R)$ and joint angles $(J_1, J_2, J_3, J_4)$ are continuously requested from the leader arm's end effector via high-speed serial communication. An exponential moving average filter conditions the signal, suppressing high-frequency noise and hand tremor.
-
-3. **Follower Replication (Slave / "Monkey Follow")**  
-   Spatial offsets relative to a synchronized neutral origin are mapped directly to the follower arm. Non-blocking linear move commands stream updates at 50 Hz, achieving an approximate 12 ms control loop latency.
-
-4. **End Effector Control**  
-   Auxiliary tools, including the follower arm's pneumatic suction cup, are managed independently through keyboard hotkeys or the telemetry interface.
-
----
-
-## Technical Specifications
-
-### Position Vector Pipeline
-
-#### 1. Leader Telemetry Extraction
-The system polls the leader arm over a 115,200 baud USB serial interface using the `GET_POSE` command protocol. The 32-byte payload is unpacked into 32-bit floating-point Cartesian coordinates:
-
-$$
-\mathbf{P}_{\text{raw}} = \begin{bmatrix} X \\ Y \\ Z \\ R \end{bmatrix}
-$$
-
-To prevent micro-jitter from affecting smooth playback, the incoming pose updates pass through an Exponential Moving Average (EMA) filter with smoothing factor $\alpha = 0.4$:
-
-$$
-\mathbf{P}_{\text{filtered}}^{(t)} = \alpha \cdot \mathbf{P}_{\text{raw}}^{(t)} + (1 - \alpha) \cdot \mathbf{P}_{\text{filtered}}^{(t-1)}
-$$
-
-#### 2. Follower Movement Replication
-- **Synchronized Homing**: Upon initialization, both master and slave arms home to a shared neutral pose $(X: 200\text{ mm}, Y: 0\text{ mm}, Z: 50\text{ mm}, R: 0^\circ)$.
-- **Relative Delta Mapping**: Spatial displacements on the master arm relative to neutral dictate target positions for the slave arm:
-
-$$
-\begin{aligned}
-X_{\text{target}} &= \text{NEUTRAL}_X + (X_{\text{leader}} - \text{NEUTRAL}_X) \\
-Y_{\text{target}} &= \text{NEUTRAL}_Y + (Y_{\text{leader}} - \text{NEUTRAL}_Y) \\
-Z_{\text{target}} &= \text{NEUTRAL}_Z + (Z_{\text{leader}} - \text{NEUTRAL}_Z)
-\end{aligned}
-$$
-
-- **Workspace Envelope Constraints**: Output coordinates are bounded to hardware safety envelopes:
-  - $X \in [120.0\text{ mm}, 300.0\text{ mm}]$
-  - $Y \in [-250.0\text{ mm}, 250.0\text{ mm}]$
-  - $Z \in [-40.0\text{ mm}, 140.0\text{ mm}]$
-- **Deadband Filtering**: Displacements smaller than $2.0\text{ mm}$ are ignored to avoid serial bus saturation and unnecessary motor oscillation.
-- **Asynchronous Execution**: Motion updates are dispatched using non-blocking linear PTP instructions (`MOVL_XYZ` with `wait=False`) for fluid trajectory tracking.
-
----
-
-## Interface & Telemetry
-
-The desktop interface, rendered with Dear PyGui, provides real-time telemetry and diagnostic metrics:
-
-- **2D Spatial Scope**: Live XY plane visualization showing master, slave, and neutral spatial vectors.
-- **Telemetry Console**: Real-time position tracking, Z-depth status indicators, active port connections, and Euclidean position error:
-
-$$
-\Delta = \sqrt{(X_{\text{leader}} - X_{\text{follower}})^2 + (Y_{\text{leader}} - Y_{\text{follower}})^2 + (Z_{\text{leader}} - Z_{\text{follower}})^2}
-$$
-
-- **End Effector Diagnostics**: Direct status monitor and toggle for end-effector suction attachments.
-
----
-
-## Getting Started
-
-### Requirements
-- Python 3.12 or later
-- `uv` package manager
-- Two Dobot Magician robotic arms connected via USB serial
-
-### Quick Start
-
-1. Install dependencies:
-   ```bash
-   uv sync
-   ```
-
-2. Discover connected serial devices:
-   ```bash
-   uv run python main.py --list-ports
-   ```
-
-3. Launch teleoperation:
-   ```bash
-   uv run python main.py
-   ```
-
-### Command Line Options
-
-```bash
-# Explicitly assign leader and follower serial ports
-uv run python main.py --leader /dev/cu.usbserial-1410 --follower /dev/cu.usbserial-1420
-
-# Swap master and slave assignments
-uv run python main.py --swap
+```sh
+uv sync
+uv run python main.py --list-ports
+uv run python main.py --status --leader /dev/cu.usbserial-1410 --follower /dev/cu.usbserial-1420
+uv run python main.py --terminal --leader /dev/cu.usbserial-1410 --follower /dev/cu.usbserial-1420
 ```
 
----
+Pass the actual ports shown by `--list-ports`. Automatic assignment works when
+exactly two USB serial candidates are present. `--swap` reverses the initial
+assignment. Omit `--terminal` for the desktop telemetry and controls.
 
-## Keybindings
+Both interfaces open paused. Clear both workspaces, then run `home both` and
+wait for **Shared home verified** before entering `start`. The desktop buttons
+are **Home both** and **Start**. On the leader, use the Magician’s forearm
+unlock button for hand-guided input. Release it before that arm becomes a
+follower. Keep the moving arm’s swept volume clear.
 
-| Key | Function |
-| :--- | :--- |
-| **S** | Toggle follower suction cup |
-| **Q** | Safely exit application and release serial connections |
+| Terminal command | Action |
+|---|---|
+| `leader` / `follower` | Select the arm for status, home, and suction |
+| `status` / `status both` | Read pose, port, suction, and home state |
+| `home` / `home both` | Return the selected arm or both arms to shared home while paused |
+| `start` / `pause` | Start following or force-stop and clear motion |
+| `swap` | Reverse roles while paused. Run `start` to follow in the new direction |
+| `suction` / `suction on` / `suction off` | Control suction on the selected arm |
+| `help` / `quit` | Show commands or exit |
 
-> **Safety Notice**: Ensure both workspace envelopes are clear before launching. Both robotic arms execute homing maneuvers to `X: 200mm, Y: 0mm, Z: 50mm` on initialization.
+Use `pause` → `swap` → `start` to reverse direction. The desktop also accepts
+**Esc** to pause, **S** for follower suction, and **Q** to quit. JESTER stops
+its active queue and turns off suction it enabled on exit. Remove any payload
+before exiting.
+
+For standalone homing, run one of:
+
+```sh
+uv run python main.py --home both --leader PORT_A --follower PORT_B
+uv run python main.py --home follower --follower PORT_B
+```
+
+## Home and limits
+
+The shared pose is **J1 = 0°, J2 = 45°, J3 = 45°, J4 = 0°**, the manufacturer’s
+documented default. JESTER returns to these angles with a guarded, low-speed
+joint move and verifies the measured angles within 0.5°. This requires a
+referenced arm already inside the measured operating envelope. For an arm
+with an invalid reference or lost steps, use DobotLab’s hardware homing
+procedure in a clear workspace. That procedure sweeps the base to a limit.
+[Magician communication protocol §1.6](https://download.dobot.cc/product-manual/dobot-magician/pdf/en/Dobot-Communication-Protocol-V1.1.5.pdf#page=17) ·
+[Magician homing procedure](https://download.dobot.cc/DobotStudio-pro/20230816/Dobot%20Magician%20V2%20User%20Guide%20%28DobotLab-based%29%20V2.3.1.pdf#page=107)
+
+| Axis | Published travel | JESTER measured envelope | JESTER command range |
+|---|---:|---:|---:|
+| J1 base | −90° to 90° | −75° to 75° | −73° to 73° |
+| J2 rear arm | 0° to 85° | 30° to 60° | 32° to 58° |
+| J3 forearm | −10° to 90° | 30° to 60° | 32° to 58° |
+| J4 wrist | −90° to 90° | −75° to 75° | −73° to 73° |
+
+The travel column uses Dobot’s narrower user-guide figures. The software range
+keeps the two links near their default home angles and reserves 2° of tracking
+margin on each joint. Valid leader samples are clamped. A follower start
+outside the measured envelope is refused. The driver configures and reads back
+30°/s and 60°/s² PTP joint parameters, validates fresh pose and alarm telemetry,
+and allows one queued move at a time. Follow moves step at most 4° per axis.
+Protocol errors, expired samples, alarms, and measured trajectory violations
+latch a fault and trigger a software stop attempt. Check the hardware before
+restarting. [Magician user guide §2.4.1](https://download.dobot.cc/DobotStudio-pro/20230816/Dobot%20Magician%20V2%20User%20Guide%20%28DobotLab-based%29%20V2.3.1.pdf#page=14)
+
+These checks bound JESTER’s commands and monitor reported motion. Physical
+stopping still depends on the firmware and USB link. Validate clearance for
+your mounts, tools, cables, and bench with no payload. If homing refuses a valid
+but out-of-envelope arm, use the forearm unlock to return it near the shared
+pose with motion paused and the workspace clear. Use a physical stop for a
+hardware fault or failed stop acknowledgement.
+
+## Verification
+
+Run the fake-serial tests with `uv run --locked python -m unittest discover -s tests -v`.
+For the first bench check, use `--status` to confirm port assignments and joint
+readings. Home one unloaded arm at a time, then start following with small
+leader movements. Verify pause, suction, and both directions of role swapping
+with clear swept volumes.
