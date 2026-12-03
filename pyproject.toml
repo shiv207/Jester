@@ -6,8 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "dearpygui>=2.3.1",
-    "numpy>=2.5.1",
-    "pydobot",
+    "jester-pydobot",
     "pyserial>=3.5",
 ]
 
@@ -17,4 +16,4 @@ members = [
 ]
 
 [tool.uv.sources]
-pydobot = { workspace = true, editable = true }
+jester-pydobot = { workspace = true, editable = true }
