@@ -7,11 +7,13 @@ from __future__ import annotations
 import argparse
 import math
 import sys
+from contextlib import ExitStack
 
 import dearpygui.dearpygui as dpg
 
 from robot import (
-    NEUTRAL,
+    FACTORY_HOME_JOINTS,
+    HOME_TOLERANCE_DEG,
     RobotController,
     RobotPose,
     pair_leader_follower,
@@ -59,6 +61,8 @@ def parse_args():
     p.add_argument("--leader", default=None)
     p.add_argument("--follower", default=None)
     p.add_argument("--swap", action="store_true")
+    p.add_argument("--external-leader", action="store_true",
+                   help="read the leader's pose while its external controller drives it")
     p.add_argument("--robot", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--port", default=None, help=argparse.SUPPRESS)
     return p.parse_args()
@@ -171,7 +175,8 @@ def _refresh_suction_button() -> None:
         dpg.bind_item_theme("btn_suction", "theme_suck_off")
 
 
-def build_ui(leader_port: str, follower_port: str) -> None:
+def build_ui(leader: RobotController, follower: RobotController) -> None:
+    lp, fp = leader.home, follower.home
     with dpg.window(
         tag="main",
         label="JESTER",
@@ -211,17 +216,17 @@ def build_ui(leader_port: str, follower_port: str) -> None:
                     with dpg.plot_axis(dpg.mvYAxis, label="Y mm", tag="scope_y"):
                         dpg.set_axis_limits("scope_y", -250, 250)
                         dpg.add_scatter_series(
-                            [NEUTRAL.x], [NEUTRAL.y], label="neutral", tag="series_neutral"
+                            [lp.x], [lp.y], label="neutral", tag="series_neutral"
                         )
                         dpg.add_scatter_series(
-                            [NEUTRAL.x], [NEUTRAL.y], label="do", tag="series_do"
+                            [lp.x], [lp.y], label="do", tag="series_do"
                         )
                         dpg.add_scatter_series(
-                            [NEUTRAL.x], [NEUTRAL.y], label="follow", tag="series_follow"
+                            [fp.x], [fp.y], label="follow", tag="series_follow"
                         )
                         dpg.add_line_series(
-                            [NEUTRAL.x, NEUTRAL.x],
-                            [NEUTRAL.y, NEUTRAL.y],
+                            [lp.x, fp.x],
+                            [lp.y, fp.y],
                             label="link",
                             tag="series_link",
                         )
@@ -238,9 +243,9 @@ def build_ui(leader_port: str, follower_port: str) -> None:
                 dpg.add_spacer(height=4)
 
                 dpg.add_text("LEADER  /  DO", color=(70, 160, 180))
-                dpg.add_text(_fmt_pose(NEUTRAL), tag="txt_leader", color=(200, 210, 220))
+                dpg.add_text(_fmt_pose(lp), tag="txt_leader", color=(200, 210, 220))
                 dpg.add_text(
-                    leader_port.replace("/dev/", ""),
+                    leader.port.replace("/dev/", ""),
                     color=(90, 90, 100),
                     tag="txt_leader_port",
                 )
@@ -250,9 +255,9 @@ def build_ui(leader_port: str, follower_port: str) -> None:
                 dpg.add_spacer(height=10)
 
                 dpg.add_text("PRIMARY  /  FOLLOW", color=(90, 230, 200))
-                dpg.add_text(_fmt_pose(NEUTRAL), tag="txt_follow", color=(200, 210, 220))
+                dpg.add_text(_fmt_pose(fp), tag="txt_follow", color=(200, 210, 220))
                 dpg.add_text(
-                    follower_port.replace("/dev/", ""),
+                    follower.port.replace("/dev/", ""),
                     color=(90, 90, 100),
                     tag="txt_follow_port",
                 )
@@ -270,7 +275,7 @@ def build_ui(leader_port: str, follower_port: str) -> None:
                 dpg.add_slider_float(
                     tag="slider_z_leader",
                     label="",
-                    default_value=NEUTRAL.z,
+                    default_value=lp.z,
                     min_value=-40,
                     max_value=140,
                     width=-1,
@@ -280,7 +285,7 @@ def build_ui(leader_port: str, follower_port: str) -> None:
                 dpg.add_slider_float(
                     tag="slider_z_follow",
                     label="",
-                    default_value=NEUTRAL.z,
+                    default_value=fp.z,
                     min_value=-40,
                     max_value=140,
                     width=-1,
@@ -344,7 +349,6 @@ def on_viewport_resize(_sender, app_data) -> None:
 def update_ui(lp: RobotPose, fp: RobotPose, err: float) -> None:
     dpg.set_value("series_do", [[lp.x], [lp.y]])
     dpg.set_value("series_follow", [[fp.x], [fp.y]])
-    dpg.set_value("series_neutral", [[NEUTRAL.x], [NEUTRAL.y]])
     dpg.set_value("series_link", [[lp.x, fp.x], [lp.y, fp.y]])
     dpg.set_value("txt_leader", _fmt_pose(lp))
     dpg.set_value("txt_follow", _fmt_pose(fp))
@@ -371,25 +375,51 @@ def main() -> None:
     print("JESTER — monkey do / monkey follow")
     print(f"  Leader  (do):     {leader_port}")
     print(f"  Primary (follow): {follower_port}")
+    if args.external_leader:
+        print("  Leader input: external controller. Keep the sticks centered until startup verifies both poses.")
 
-    leader = RobotController(leader_port, name="leader", velocity=80.0, acceleration=80.0)
-    follower = RobotController(
-        follower_port, name="primary", velocity=150.0, acceleration=150.0
-    )
+    with ExitStack() as arms:
+        leader = RobotController(leader_port, name="leader", velocity=80.0, acceleration=80.0,
+                                 read_only=args.external_leader)
+        arms.callback(leader.close)
+        leader_start = leader.check_homing_pose()
+        target = FACTORY_HOME_JOINTS
+        if args.external_leader:
+            leader.check_following_workspace(leader_start)
+            target = leader_start.joints
+        follower = RobotController(follower_port, name="follower", velocity=150.0, acceleration=150.0)
+        arms.callback(follower.close)
+        follower.check_homing_pose()
+        if args.external_leader:
+            leader.verify_start_pose(target)
+        else:
+            leader.move_to_start_pose(target)
+        follower.move_to_start_pose(target)
+        leader_home = leader.verify_start_pose(target)
+        follower_home = follower.verify_start_pose(target)
+        if args.external_leader:
+            leader.check_following_workspace(leader_home)
+            follower.check_following_workspace(follower_home)
+        if any(abs(a - b) > HOME_TOLERANCE_DEG for a, b in zip(leader_home.joints, follower_home.joints)):
+            raise RuntimeError(f"Starting poses differ: leader {leader_home.joints}, follower {follower_home.joints}")
+        label = "Shared starting pose" if args.external_leader else "Shared home"
+        print(f"{label} verified: leader {leader_home.joints}, follower {follower_home.joints}")
+        if args.external_leader:
+            arms.callback(follower.stop_following)
+        follower.start_following()
+        run_console(leader, follower)
+
+
+def run_console(leader: RobotController, follower: RobotController) -> None:
     _state["leader"] = leader
     _state["follower"] = follower
-
-    print("Homing both Magicians to shared neutral...")
-    leader.go_neutral(wait=True)
-    follower.go_neutral(wait=True)
-    print(f"Neutral locked at X{NEUTRAL.x:.0f} Y{NEUTRAL.y:.0f} Z{NEUTRAL.z:.0f}")
 
     filt = LeaderFilter()
     tick = 0
 
     dpg.create_context()
     apply_xray_theme()
-    build_ui(leader_port, follower_port)
+    build_ui(leader, follower)
     dpg.create_viewport(
         title="JESTER",
         width=1180,
@@ -414,7 +444,7 @@ def main() -> None:
             if tick < 2:
                 on_viewport_resize(None, None)
             lp = filt.update(leader.read_pose())
-            follower.follow_jester(lp)
+            follower.follow_jester(lp, leader.home)
             tick += 1
             fp = follower.read_pose() if tick % 6 == 0 else follower.actual
             err = math.sqrt(
@@ -423,8 +453,6 @@ def main() -> None:
             update_ui(lp, fp, err)
             dpg.render_dearpygui_frame()
     finally:
-        leader.close()
-        follower.close()
         dpg.destroy_context()
 
 
@@ -433,4 +461,5 @@ if __name__ == "__main__":
         main()
     except Exception as e:
         print(f"Fatal: {e}", file=sys.stderr)
+        sys.exit(1)
         raise

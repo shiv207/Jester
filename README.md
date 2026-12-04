@@ -44,14 +44,14 @@ $$
 $$
 
 #### 2. Follower Movement Replication
-- **Synchronized Homing**: Upon initialization, both master and slave arms home to a shared neutral pose $(X: 200\text{ mm}, Y: 0\text{ mm}, Z: 50\text{ mm}, R: 0^\circ)$.
-- **Relative Delta Mapping**: Spatial displacements on the master arm relative to neutral dictate target positions for the slave arm:
+- **Shared home**. By default, each arm starts at Dobot's factory home joints **(0°, 45°, 45°, 0°)**. Following begins after both arms reach the target and their reported joint angles match within 0.5°. [Dobot communication protocol §1.6](https://download.dobot.cc/product-manual/dobot-magician/pdf/en/Dobot-Communication-Protocol-V1.1.5.pdf#page=17)
+- **Relative displacement**. The follower applies changes from the leader's measured home to its own measured home.
 
 $$
 \begin{aligned}
-X_{\text{target}} &= \text{NEUTRAL}_X + (X_{\text{leader}} - \text{NEUTRAL}_X) \\
-Y_{\text{target}} &= \text{NEUTRAL}_Y + (Y_{\text{leader}} - \text{NEUTRAL}_Y) \\
-Z_{\text{target}} &= \text{NEUTRAL}_Z + (Z_{\text{leader}} - \text{NEUTRAL}_Z)
+X_{\text{target}} &= X_{\text{follower home}} + (X_{\text{leader}} - X_{\text{leader home}}) \\
+Y_{\text{target}} &= Y_{\text{follower home}} + (Y_{\text{leader}} - Y_{\text{leader home}}) \\
+Z_{\text{target}} &= Z_{\text{follower home}} + (Z_{\text{leader}} - Z_{\text{leader home}})
 \end{aligned}
 $$
 
@@ -113,6 +113,21 @@ uv run python main.py --leader /dev/cu.usbserial-1410 --follower /dev/cu.usbseri
 uv run python main.py --swap
 ```
 
+### External leader controller
+
+Connect the external controller to the leader. With both workspaces clear and
+the controller sticks centered, run:
+
+```sh
+uv run --locked python main.py --external-leader --leader LEADER_PORT --follower FOLLOWER_PORT
+```
+
+JESTER reads the leader over USB and moves the follower to the leader's current
+joint angles. Use the controller to move the leader after JESTER verifies that
+the starting poses match. If the leader's pose or alarm read fails during
+following, JESTER stops the follower. For Dobot's handheld kit, power off the leader before
+connecting the USB Host module to its base UART. [Dobot stick controller guide](https://download.dobot.cc/DobotStudio-pro/20230816/Dobot%20Magician%20V2%20User%20Guide%20%28DobotLab-based%29%20V2.3.1.pdf#page=110)
+
 ---
 
 ## Keybindings
@@ -122,4 +137,4 @@ uv run python main.py --swap
 | **S** | Toggle follower suction cup |
 | **Q** | Safely exit application and release serial connections |
 
-> **Safety Notice**: Ensure both workspace envelopes are clear before launching. Both robotic arms execute homing maneuvers to `X: 200mm, Y: 0mm, Z: 50mm` on initialization.
+> Clear both workspaces before launching. Startup moves the arms to shared home one at a time. If an arm times out or reports an alarm, startup stops before following begins.

@@ -15,6 +15,10 @@ Z_MIN, Z_MAX = -40.0, 140.0
 
 # Ignore sub-mm jitter from leader readings.
 FOLLOW_DEADBAND_MM = 2.0
+FOLLOW_SPEED_MM_S = 200.0
+FOLLOW_ACCELERATION_MM_S2 = 200.0
+FACTORY_HOME_JOINTS = (0.0, 45.0, 45.0, 0.0)
+HOME_TOLERANCE_DEG = 0.5
 
 
 @dataclass
@@ -28,9 +32,9 @@ class RobotPose:
     j3: float = 0.0
     j4: float = 0.0
 
-
-# Comfortable centered Magician pose — both arms sync here at launch.
-NEUTRAL = RobotPose(x=200.0, y=0.0, z=50.0, r=0.0)
+    @property
+    def joints(self) -> tuple[float, float, float, float]:
+        return self.j1, self.j2, self.j3, self.j4
 
 
 def _clamp(v: float, lo: float, hi: float) -> float:
@@ -134,21 +138,31 @@ class RobotController:
         name: str = "dobot",
         velocity: float = 120.0,
         acceleration: float = 120.0,
+        *,
+        read_only: bool = False,
     ) -> None:
         self.port = port
         self.name = name
+        self._read_only = read_only
         self._last_move_t = 0.0
         self._interval = 0.06
         self._last_cmd: RobotPose | None = None
         self._sucking = False
-        self._device = Dobot(port=port, verbose=False)
-        time.sleep(0.25)
+        self._device = Dobot(port=port, verbose=False, read_only=read_only)
         try:
-            self._device.speed(velocity=velocity, acceleration=acceleration)
-        except Exception:
-            pass
-        self.actual = self._read_pose_or_fail()
-        self.home = NEUTRAL
+            if read_only:
+                self.actual = RobotPose(*self._device.checked_pose())
+            else:
+                time.sleep(0.25)
+                try:
+                    self._device.speed(velocity=velocity, acceleration=acceleration)
+                except Exception:
+                    pass
+                self.actual = self._read_pose_or_fail()
+        except BaseException:
+            self._device.close()
+            raise
+        self.home = self.actual
         print(f"[{name}] connected {port}")
 
     def _read_pose_or_fail(self) -> RobotPose:
@@ -163,6 +177,9 @@ class RobotController:
         raise RuntimeError(f"[{self.name}] cannot read pose: {last}")
 
     def read_pose(self) -> RobotPose:
+        if self._read_only:
+            self.actual = RobotPose(*self._device.checked_pose())
+            return self.actual
         try:
             x, y, z, r, j1, j2, j3, j4 = self._device.pose()
             self.actual = RobotPose(x, y, z, r, j1, j2, j3, j4)
@@ -170,45 +187,53 @@ class RobotController:
             pass
         return self.actual
 
-    def go_neutral(self, wait: bool = True) -> None:
-        """Move to shared NEUTRAL and set that as home for 1:1 JESTER follow."""
-        print(
-            f"[{self.name}] → neutral "
-            f"X{NEUTRAL.x:.0f} Y{NEUTRAL.y:.0f} Z{NEUTRAL.z:.0f}"
-        )
-        try:
-            self._device.speed(velocity=60.0, acceleration=60.0)
-        except Exception:
-            pass
-        try:
-            self._device.move_to(
-                NEUTRAL.x, NEUTRAL.y, NEUTRAL.z, NEUTRAL.r, wait=wait
-            )
-        except Exception as e:
-            print(f"[{self.name}] neutral move warning: {e}")
-        time.sleep(0.3 if wait else 0.1)
-        self.actual = self.read_pose()
-        self.home = RobotPose(NEUTRAL.x, NEUTRAL.y, NEUTRAL.z, NEUTRAL.r)
-        self._last_cmd = self.home
-        try:
-            self._device.speed(velocity=150.0, acceleration=150.0)
-        except Exception:
-            pass
+    def check_homing_pose(self) -> RobotPose:
+        self.actual = RobotPose(*self._device.checked_pose())
+        return self.actual
 
-    def follow_jester(self, leader_pose: RobotPose) -> bool:
+    def check_following_workspace(self, pose: RobotPose) -> None:
+        if not (X_MIN <= pose.x <= X_MAX and Y_MIN <= pose.y <= Y_MAX and Z_MIN <= pose.z <= Z_MAX):
+            raise RuntimeError(f"{self.port}: pose outside following workspace, XYZ {(pose.x, pose.y, pose.z)}")
+
+    def move_to_start_pose(self, target: tuple[float, float, float, float]) -> None:
+        print(f"[{self.name}] → starting joints {target}")
+        self._device.move_to_joints(target, tolerance=HOME_TOLERANCE_DEG)
+
+    def verify_start_pose(self, target: tuple[float, float, float, float]) -> RobotPose:
+        pose = self.check_homing_pose()
+        if any(abs(actual - expected) > HOME_TOLERANCE_DEG for actual, expected in zip(pose.joints, target)):
+            raise RuntimeError(f"{self.port}: start pose not verified, reported {pose.joints}, target {target}")
+        self.home = pose
+        self._last_cmd = self.home
+        return pose
+
+    def start_following(self) -> None:
+        self._device.set_cartesian_motion(velocity=FOLLOW_SPEED_MM_S, acceleration=FOLLOW_ACCELERATION_MM_S2)
+        self._device.start_motion()
+        print(f"[{self.name}] Cartesian settings verified: {FOLLOW_SPEED_MM_S:g} mm/s, "
+              f"{FOLLOW_ACCELERATION_MM_S2:g} mm/s²")
+
+    def stop_following(self) -> None:
+        try:
+            self._device.stop_motion()
+        finally:
+            if self._sucking:
+                self._device.suck(False, queued=False)
+                self._sucking = False
+
+    def follow_jester(self, leader_pose: RobotPose, leader_home: RobotPose | None = None) -> bool:
         """
-        JESTER: monkey do → monkey follow.
-        Both homes are the same NEUTRAL, so follower target ≈ leader XYZ.
+        Apply the leader's Cartesian displacement from its measured home.
         """
         now = time.monotonic()
         if now - self._last_move_t < self._interval:
             return False
 
-        x = _clamp(self.home.x + (leader_pose.x - self.home.x), X_MIN, X_MAX)
-        y = _clamp(self.home.y + (leader_pose.y - self.home.y), Y_MIN, Y_MAX)
-        z = _clamp(self.home.z + (leader_pose.z - self.home.z), Z_MIN, Z_MAX)
-        # With identical homes this is just the leader pose (clamped).
-        r = leader_pose.r
+        reference = leader_home if leader_home is not None else self.home
+        x = _clamp(self.home.x + (leader_pose.x - reference.x), X_MIN, X_MAX)
+        y = _clamp(self.home.y + (leader_pose.y - reference.y), Y_MIN, Y_MAX)
+        z = _clamp(self.home.z + (leader_pose.z - reference.z), Z_MIN, Z_MAX)
+        r = self.home.r + (leader_pose.r - reference.r)
 
         if self._last_cmd is not None:
             dx = x - self._last_cmd.x
